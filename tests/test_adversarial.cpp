@@ -10,12 +10,14 @@
 // code is defensible the exact code is asserted; where the shape of the input
 // leaves several codes defensible only a refusal is required.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1769,4 +1771,37 @@ NDO_TEST(Utf8ValidatorRefusesMalformedSequences) {
   NDO_CHECK(!ndo::IsValidUtf8(ByteText({0xF0, 0x9F, 0x98})));
   NDO_CHECK(!ndo::IsValidUtf8(ByteText({0xC3, 0x28})));
   NDO_CHECK(!ndo::IsValidUtf8(std::string("ok") + ByteText({0xFF}) + "tail"));
+}
+
+NDO_TEST(LedgerFileReplacementWaitsForAReaderToClose) {
+  TempDir dir("adversarial");
+  const ndo::FindingLedger source = MakeRichLedger();
+  const std::string path = dir.File("ledger-reader.ndo");
+  NDO_CHECK_STATUS(ndo::SaveLedgerFile(source, path, ndo::FabricEpoch::FromValue(1),
+                                       ndo::Incarnation::FromValue(1),
+                                       ndo::RuntimeLimits{}.max_ledger_bytes));
+  bool reader_opened = false;
+  bool saved = false;
+  {
+    // Another tool reading the ledger (an inspection, a scan) holds the file
+    // open while it is replaced, and closes it shortly after.
+    std::ifstream reader(path, std::ios::binary);
+    reader_opened = reader.is_open();
+    std::thread writer([&source, &path, &saved] {
+      saved = ndo::SaveLedgerFile(source, path, ndo::FabricEpoch::FromValue(1),
+                                  ndo::Incarnation::FromValue(2),
+                                  ndo::RuntimeLimits{}.max_ledger_bytes)
+                  .ok();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+    writer.join();
+  }
+  NDO_CHECK(reader_opened);
+  // The replacement waits for the reader instead of failing the save.
+  NDO_CHECK(saved);
+  ndo::FindingLedger loaded;
+  ndo::LedgerRecoveryReport report;
+  NDO_CHECK_STATUS(ndo::LoadLedgerFile(path, ndo::RuntimeLimits{}, ndo::FabricEpoch::FromValue(1),
+                                       loaded, report));
 }

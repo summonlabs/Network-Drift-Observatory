@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -493,5 +494,54 @@ NDO_TEST(IntentCanBePublishedOverTheWire) {
 
   NDO_CHECK_STATUS(publisher.Close());
   NDO_CHECK_STATUS(server.Stop());
+  NDO_CHECK_STATUS(observatory.Stop());
+}
+
+NDO_TEST(ASecondListenerCannotTakeAListeningPort) {
+  auto first = ndo::Listener::Bind("127.0.0.1", 0, 8);
+  NDO_CHECK(first.ok());
+  if (!first.ok()) {
+    return;
+  }
+  const std::uint16_t port = first.value().local_port();
+  NDO_CHECK(port != 0);
+  auto second = ndo::Listener::Bind("127.0.0.1", port, 8);
+  // Two observatories must never share one listening port: the second bind fails.
+  NDO_CHECK(!second.ok());
+}
+
+NDO_TEST(StopDoesNotWaitForAnIdleSession) {
+  ndo::Observatory observatory(ServerObservatoryConfig(), []() { return ndo::SystemNow(); });
+  NDO_CHECK_STATUS(observatory.Start());
+  ndo::ServerConfig config = ServerConfig();
+  // The production idle timeout: a session that sends nothing is held this long.
+  config.session_idle_timeout_millis = 60000;
+  ndo::ObservationServer server(observatory, config);
+  NDO_CHECK_STATUS(server.Start());
+  auto idle = ndo::Socket::Connect("127.0.0.1", server.port());
+  NDO_CHECK(idle.ok());
+  // A bounded readiness wait, not a pass condition: a session thread serves
+  // the idle client and waits in a receive for its greeting.
+  bool serving = false;
+  for (int round = 0; idle.ok() && round < 2000 && !serving; ++round) {
+    serving = server.Stats().active_sessions == 1;
+    if (!serving) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  // Stop() runs on a helper thread, so a Stop() that waits on the idle client
+  // is observed instead of hanging the suite; closing the client releases it.
+  std::promise<ndo::Status> stopped;
+  std::future<ndo::Status> done = stopped.get_future();
+  std::thread stopper([&server, &stopped]() { stopped.set_value(server.Stop()); });
+  const bool returned = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  if (idle.ok()) {
+    idle.value().Close();
+  }
+  stopper.join();
+  NDO_CHECK(serving);
+  // Stop() ends the session's pending receive instead of waiting out the 60 s
+  // idle timeout.
+  NDO_CHECK(returned);
   NDO_CHECK_STATUS(observatory.Stop());
 }

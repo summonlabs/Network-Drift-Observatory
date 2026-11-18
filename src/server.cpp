@@ -77,6 +77,10 @@ Status ObservationServer::Stop() {
   if (accept_thread_.joinable()) {
     accept_thread_.join();
   }
+  // A session the acceptor registered after the pass above was never shut
+  // down, and joining its thread would wait out its idle timeout, so every
+  // session is shut down again once the acceptor has stopped.
+  CloseAllSessions();
   std::vector<std::thread> threads;
   {
     std::lock_guard<std::mutex> lock(sessions_mutex_);

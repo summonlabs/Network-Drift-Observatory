@@ -110,7 +110,10 @@ endif()
 
 if(NDO_ENABLE_SANITIZERS)
   if(MSVC)
-    target_compile_options(network_drift_observatory PUBLIC /fsanitize=address)
+    # Debug information is required: without it MSVC warns C5072 for every
+    # source, which NDO_WARNINGS_AS_ERRORS turns into an error.
+    target_compile_options(network_drift_observatory PUBLIC /fsanitize=address /Zi)
+    target_link_options(network_drift_observatory PUBLIC /INCREMENTAL:NO /DEBUG)
   else()
     target_compile_options(network_drift_observatory PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(network_drift_observatory PUBLIC -fsanitize=address,undefined)

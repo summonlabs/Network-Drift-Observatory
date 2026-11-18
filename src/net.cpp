@@ -186,7 +186,11 @@ void Socket::ShutdownSend() {
 void Socket::ShutdownBoth() {
 #if defined(_WIN32)
   if (handle_ >= 0) {
+    // shutdown() does not end a recv() another thread is already blocked in
+    // on Windows; cancelling the socket's pending I/O does. Without it Stop()
+    // waited out every idle session's receive timeout.
     ::shutdown(static_cast<SOCKET>(handle_), SD_BOTH);
+    (void)::CancelIoEx(reinterpret_cast<HANDLE>(static_cast<SOCKET>(handle_)), nullptr);
   }
 #endif
 }
@@ -390,9 +394,11 @@ Result<Listener> Listener::Bind(const std::string& address, std::uint16_t port, 
     if (socket_handle == INVALID_SOCKET) {
       continue;
     }
-    const BOOL reuse = TRUE;
-    ::setsockopt(socket_handle, SOL_SOCKET, SO_REUSEADDR,
-                 reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    // SO_REUSEADDR on Windows lets a second socket bind a port that is still
+    // listening; exclusive use makes that second bind fail instead.
+    const BOOL exclusive = TRUE;
+    ::setsockopt(socket_handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                 reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
     if (::bind(socket_handle, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) != 0) {
       closesocket(socket_handle);
       continue;
