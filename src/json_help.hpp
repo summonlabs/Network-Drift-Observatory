@@ -50,6 +50,14 @@ inline Status CheckMembers(const Value::Map& map, std::initializer_list<std::str
   return Status(StatusCode::Ok, ReasonCode::None);
 }
 
+inline Status DuplicateEntry(const char* what, std::string_view name) {
+  std::string text(what);
+  text.append(": ");
+  text.append(name);
+  text.append(" is declared twice");
+  return Status::Rejected(ReasonCode::EncodingDuplicateKey, std::move(text));
+}
+
 inline const Value* FindMember(const Value::Map& map, std::string_view name) {
   const auto found = map.find(name);
   if (found == map.end()) {

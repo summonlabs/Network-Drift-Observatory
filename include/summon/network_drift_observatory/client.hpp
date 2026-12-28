@@ -70,6 +70,9 @@ class NDO_API ObservationPublisher {
  private:
   Status SendFrame(FrameType type, std::uint16_t flags, const Value& payload);
   Status ReadFrame(FrameHeader& header, std::vector<std::uint8_t>& payload);
+  /// Reads the answer to the frame just sent. A session without an answer is
+  /// closed: a late answer would be taken for the one to the next frame.
+  Status ReadAnswer(FrameType expected, AckPayload& ack);
 
   ClientConfig config_;
   Socket socket_;

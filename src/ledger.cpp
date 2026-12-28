@@ -24,7 +24,7 @@ std::string BoundedDetail(std::string text, std::size_t limit = 240) {
   if (text.size() <= limit) {
     return text;
   }
-  text.resize(limit);
+  text.resize(Utf8PrefixLength(text, limit));
   text.append("...");
   return text;
 }
@@ -121,9 +121,9 @@ Status FindingLedger::CommitIntent(const IntentGenerationDocument& document, Ndo
 
   const auto found = baselines_.find(document.target);
   if (found == baselines_.end()) {
-    if (baselines_.size() >= limits_.max_targets) {
-      return Status::Limit(ReasonCode::LimitObjectsExceeded,
-                           "committed intent target count exceeds the envelope");
+    status = CheckTrackedBounds(document.target, nullptr);
+    if (!status.ok()) {
+      return status;
     }
     IntentBaseline baseline;
     baseline.target = document.target;
@@ -137,6 +137,11 @@ Status FindingLedger::CommitIntent(const IntentGenerationDocument& document, Ndo
     baseline.objects = document.objects;
     baselines_.emplace(document.target, std::move(baseline));
     report.committed_generation = document.generation;
+    // Findings from before the first commit said that intent was missing.
+    status = RebaseFindingsForTarget(document.target, document.generation, now, report);
+    if (!status.ok()) {
+      return status;
+    }
 
     TimelineEntry entry;
     entry.kind = TimelineEventKind::Created;
@@ -293,6 +298,26 @@ const IntentBaseline* FindingLedger::FindBaseline(const TargetId& target) const 
   return &found->second;
 }
 
+Status FindingLedger::CheckTrackedBounds(const TargetId& target, const SourceId* source) const {
+  const std::vector<TargetId> targets = Targets();
+  if (targets.size() >= limits_.max_targets &&
+      !std::binary_search(targets.begin(), targets.end(), target)) {
+    return Status::Limit(ReasonCode::LimitObjectsExceeded,
+                         "tracked target count exceeds the envelope");
+  }
+  if (source != nullptr) {
+    std::set<SourceId> sources;
+    for (const auto& entry : windows_) {
+      sources.insert(entry.first.source);
+    }
+    if (sources.size() >= limits_.max_sources && sources.find(*source) == sources.end()) {
+      return Status::Limit(ReasonCode::LimitObjectsExceeded,
+                           "observation source count exceeds the envelope");
+    }
+  }
+  return Status(StatusCode::Ok, ReasonCode::None);
+}
+
 std::vector<TargetId> FindingLedger::Targets() const {
   std::vector<TargetId> targets;
   targets.reserve(baselines_.size() + windows_.size());
@@ -329,8 +354,14 @@ Status FindingLedger::RecordObservation(const ObservationSnapshot& snapshot,
 
   const Digest digest = snapshot.ComputeContentDigest();
   const SourceWindowKey key{snapshot.target, snapshot.source};
-  auto& window = windows_[key];
-
+  const auto known = windows_.find(key);
+  if (known == windows_.end()) {
+    status = CheckTrackedBounds(snapshot.target, &snapshot.source);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+  auto& window = known == windows_.end() ? windows_[key] : known->second;
   if (!window.empty()) {
     const RetainedObservation& newest = window.back();
     if (snapshot.incarnation < newest.snapshot.incarnation) {
@@ -341,22 +372,34 @@ Status FindingLedger::RecordObservation(const ObservationSnapshot& snapshot,
       return Status::Stale(ReasonCode::FencedStaleEpoch,
                            "observation epoch predates the newest retained observation");
     }
-    if (snapshot.incarnation == newest.snapshot.incarnation &&
-        snapshot.sequence == newest.snapshot.sequence) {
-      if (digest == newest.snapshot.ComputeContentDigest()) {
-        report.duplicate_identical = true;
+    for (RetainedObservation& retained : window) {
+      if (snapshot.epoch != retained.snapshot.epoch ||
+          snapshot.incarnation != retained.snapshot.incarnation ||
+          snapshot.sequence != retained.snapshot.sequence) {
+        continue;
+      }
+      if (!(digest == retained.snapshot.ComputeContentDigest())) {
+        return Status::Conflict(ReasonCode::ObservationDuplicateConflicting,
+                                "two observations claim the same source sequence with different content");
+      }
+      if (retained.recovered && !recovered) {
+        // The source delivered it again to this incarnation: a live
+        // observation replaces the one that came from durable state.
+        retained.snapshot = snapshot;
+        retained.freshness = verdict;
+        retained.recovered = false;
+        revision_ = LedgerRevision::FromValue(revision_.value() + 1);
         return Status(StatusCode::Ok, ReasonCode::None);
       }
-      return Status::Conflict(ReasonCode::ObservationDuplicateConflicting,
-                              "two observations claim the same source sequence with different content");
+      report.duplicate_identical = true;
+      return Status(StatusCode::Ok, ReasonCode::None);
     }
-    if (snapshot.sequence < newest.snapshot.sequence) {
-      // Out-of-order arrival is preserved as evidence but never supersedes the
-      // newest observation for its source.
+    // Sequence numbers are scoped to one incarnation.
+    if (snapshot.incarnation == newest.snapshot.incarnation &&
+        snapshot.sequence < newest.snapshot.sequence) {
       report.superseded_older = true;
     }
   }
-
   const auto order = [](const RetainedObservation& lhs, const RetainedObservation& rhs) {
     if (lhs.snapshot.epoch != rhs.snapshot.epoch) {
       return lhs.snapshot.epoch < rhs.snapshot.epoch;
@@ -432,6 +475,177 @@ std::size_t FindingLedger::InvalidateRetainedEvidence(ReasonCode reason, NdoTime
 // evaluation
 // ---------------------------------------------------------------------------
 
+bool FindingLedger::WouldResolve(const Finding& finding, const TargetEvaluation& evaluation,
+                                 std::uint32_t required) const {
+  std::uint32_t streak = 0;
+  if (const auto counted = resolution_streak_.find(finding.id);
+      counted != resolution_streak_.end()) {
+    streak = counted->second;
+  }
+  const auto last = resolution_evidence_.find(finding.id);
+  const bool counted_already = streak > 0 && !evaluation.evidence.empty() &&
+                               last != resolution_evidence_.end() &&
+                               last->second == evaluation.evidence;
+  return (counted_already ? streak : streak + 1) >= required;
+}
+
+std::size_t FindingLedger::GroupsAfter(const EvaluationOutcome& outcome,
+                                       const std::vector<bool>& accepted) const {
+  const std::uint32_t required =
+      outcome.resolution_confirmations == 0 ? 1 : outcome.resolution_confirmations;
+  std::set<TargetId> evaluated;
+  std::size_t total = 0;
+  for (std::size_t index = 0; index < outcome.targets.size(); ++index) {
+    if (!accepted[index]) {
+      continue;
+    }
+    const TargetEvaluation& evaluation = outcome.targets[index];
+    evaluated.insert(evaluation.target);
+    // One group forms for each cause of each baseline generation, so counting
+    // the findings that will be live is enough.
+    std::map<std::pair<std::uint64_t, RootCauseKind>, std::size_t> live;
+    std::set<FindingId> drafted;
+    std::set<std::pair<std::string, std::string>> explained;
+    for (const FindingDraft& draft : evaluation.drafts) {
+      FindingIdentity identity;
+      identity.target = draft.target;
+      identity.object = draft.object;
+      identity.path = draft.path;
+      identity.klass = draft.klass;
+      identity.baseline_generation = draft.baseline_generation;
+      identity.qualifier = draft.qualifier;
+      if (!drafted.insert(identity.ComputeId()).second) {
+        continue;
+      }
+      explained.emplace(draft.object.str(), draft.path.ToText());
+      ++live[{draft.baseline_generation.value(), CauseFor(draft.klass)}];
+    }
+    for (const auto& entry : findings_) {
+      const Finding& finding = entry.second;
+      if (!(finding.identity.target == evaluation.target) || !IsLiveState(finding.state) ||
+          drafted.find(entry.first) != drafted.end()) {
+        continue;
+      }
+      if (evaluation.compliance_decidable &&
+          ((finding.baseline_generation == evaluation.baseline_generation &&
+            explained.find({finding.identity.object.str(), finding.identity.path.ToText()}) !=
+                explained.end()) ||
+           WouldResolve(finding, evaluation, required))) {
+        continue;
+      }
+      ++live[{finding.baseline_generation.value(), CauseFor(finding.klass)}];
+    }
+    for (const auto& bucket : live) {
+      if (CauseFormsGroup(bucket.first.second, bucket.second)) {
+        ++total;
+      }
+    }
+  }
+  for (const auto& entry : groups_) {
+    if (evaluated.find(entry.second.target) == evaluated.end()) {
+      ++total;
+    }
+  }
+  return total;
+}
+
+void FindingLedger::DropSuppression(Finding& finding) {
+  finding.suppression.reset();
+  finding.suppression_origin = SuppressionOrigin::None;
+  finding.suppressed_by = ActorId{};
+  finding.suppression_reason.clear();
+  finding.suppression_expires_at.reset();
+  if (suppressions_active_ > 0) {
+    --suppressions_active_;
+  }
+  if (finding.state == FindingState::Suppressed) {
+    finding.state =
+        finding.acknowledged_by.empty() ? FindingState::Open : FindingState::Acknowledged;
+  }
+}
+
+// Brings the policy suppression of a live finding in line with the policy this
+// evaluation used. What an operator suppressed is the operator's business.
+void FindingLedger::ApplyPolicySuppression(Finding& finding, const ObservatoryPolicy& policy,
+                                           NdoTime now, LedgerApplyReport& report) {
+  if (finding.suppression.has_value() && finding.suppression_origin != SuppressionOrigin::Policy) {
+    return;
+  }
+  const SuppressionRule* rule =
+      policy.FindSuppression(finding.identity.target, finding.identity.object,
+                             finding.identity.path, finding.klass, finding.severity, now);
+  if (rule == nullptr && !finding.suppression.has_value()) {
+    return;
+  }
+  const bool begins = !finding.suppression.has_value();
+  if (rule != nullptr) {
+    finding.suppression = rule->id;
+    finding.suppression_origin = SuppressionOrigin::Policy;
+    finding.suppressed_by = rule->author;
+    finding.suppression_reason = BoundedDetail(rule->reason);
+    finding.suppression_expires_at = rule->expires_at;
+    finding.state = FindingState::Suppressed;
+    if (!begins) {
+      return;
+    }
+    ++suppressions_active_;
+    ++report.suppressed;
+  } else {
+    DropSuppression(finding);
+  }
+  TimelineEntry event;
+  event.kind = begins ? TimelineEventKind::Suppressed : TimelineEventKind::SuppressionExpired;
+  event.target = finding.identity.target;
+  event.object = finding.identity.object;
+  event.finding = finding.id;
+  event.at = now;
+  event.state_after = finding.state;
+  event.klass = finding.klass;
+  event.severity = finding.severity;
+  event.reason = begins ? ReasonCode::SuppressedByPolicy : ReasonCode::SuppressionExpired;
+  event.baseline_generation = finding.baseline_generation;
+  event.baseline_epoch = finding.baseline_epoch;
+  event.detail = begins ? BoundedDetail("suppressed by policy rule " + rule->id.str() + ": " +
+                                        rule->reason)
+                        : std::string("the governing suppression no longer applies");
+  finding.timeline.push_back(event);
+  AppendTimeline(event);
+}
+
+std::size_t FindingLedger::RetireUnrequiredTargets(const std::vector<TargetId>& required,
+                                                   NdoTime now) {
+  std::size_t retired = 0;
+  for (auto& entry : findings_) {
+    Finding& finding = entry.second;
+    if (finding.klass != DriftClass::IntentMissing || !IsLiveState(finding.state) ||
+        std::find(required.begin(), required.end(), finding.identity.target) != required.end()) {
+      continue;
+    }
+    finding.state = FindingState::Retired;
+    finding.reason = ReasonCode::FindingRetired;
+    finding.last_evaluated = now;
+    TimelineEntry event;
+    event.kind = TimelineEventKind::Retired;
+    event.target = finding.identity.target;
+    event.object = finding.identity.object;
+    event.finding = finding.id;
+    event.at = now;
+    event.state_after = finding.state;
+    event.klass = finding.klass;
+    event.severity = finding.severity;
+    event.reason = finding.reason;
+    event.detail = "policy no longer requires this target to be managed";
+    finding.timeline.push_back(event);
+    AppendTimeline(std::move(event));
+    RecomputeSummary(finding);
+    ++retired;
+  }
+  if (retired > 0) {
+    revision_ = LedgerRevision::FromValue(revision_.value() + 1);
+  }
+  return retired;
+}
+
 Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
                                       const ObservatoryPolicy& policy, NdoTime now,
                                       LedgerApplyReport& report) {
@@ -471,6 +685,10 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
     return Status::Limit(ReasonCode::LimitFindingsExceeded,
                          "applying this evaluation would exceed the finding envelope");
   }
+  if (GroupsAfter(outcome, accepted) > limits_.max_groups) {
+    return Status::Limit(ReasonCode::LimitObjectsExceeded,
+                         "applying this evaluation would exceed the root-cause group envelope");
+  }
 
   // Phase two: apply.
   for (std::size_t index = 0; index < outcome.targets.size(); ++index) {
@@ -491,7 +709,6 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
       drafts.emplace(id, &draft);
     }
 
-    std::set<GroupId> groups_to_drop;
     for (const auto& entry : drafts) {
       const FindingId id = entry.first;
       const FindingDraft& draft = *entry.second;
@@ -526,9 +743,6 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
         finding.last_seen = now;
         finding.last_evaluated = now;
         finding.compliance_relevant = draft.compliance_relevant;
-        const SuppressionRule* suppression =
-            policy.FindSuppression(draft.target, draft.object, draft.path, draft.klass,
-                                   draft.severity, now);
         TimelineEntry event;
         event.target = finding.identity.target;
         event.object = finding.identity.object;
@@ -541,27 +755,13 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
         if (!finding.evidence.empty()) {
           event.evidence_digest = finding.evidence.front().content_digest;
         }
-        if (suppression != nullptr) {
-          finding.state = FindingState::Suppressed;
-          finding.suppression_origin = SuppressionOrigin::Policy;
-          finding.suppression = suppression->id;
-          finding.suppressed_by = suppression->author;
-          finding.suppression_reason = suppression->reason;
-          finding.suppression_expires_at = suppression->expires_at;
-          event.kind = TimelineEventKind::Suppressed;
-          event.state_after = FindingState::Suppressed;
-          event.reason = ReasonCode::SuppressedByPolicy;
-          event.detail = BoundedDetail("suppressed by policy rule " + suppression->id.str() +
-                                       ": " + suppression->reason);
-          ++report.suppressed;
-        } else {
-          event.kind = TimelineEventKind::Created;
-          event.state_after = FindingState::Open;
-          event.reason = ReasonCode::FindingCreated;
-          event.detail = BoundedDetail(std::string("finding created: ") + ToText(draft.reason));
-        }
+        event.kind = TimelineEventKind::Created;
+        event.state_after = FindingState::Open;
+        event.reason = ReasonCode::FindingCreated;
+        event.detail = BoundedDetail(std::string("finding created: ") + ToText(draft.reason));
         finding.timeline.push_back(event);
         AppendTimeline(event);
+        ApplyPolicySuppression(finding, policy, now, report);
         RecomputeSummary(finding);
         findings_.emplace(id, std::move(finding));
         ++report.created;
@@ -605,9 +805,11 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
                                    !(finding.observed == previous_observed);
 
       if (was_resolved || was_superseded || was_retired) {
-        finding.state = FindingState::Open;
+        // A suppression ends when it is cleared or expires, not because the
+        // drift was away for a while.
+        finding.state =
+            finding.suppression.has_value() ? FindingState::Suppressed : FindingState::Open;
         finding.resolved_at = NdoTime{};
-        finding.resolution_confirmations = 0;
         ++finding.reopen_count;
         ++report.reopened;
         TimelineEntry event;
@@ -616,7 +818,7 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
         event.object = finding.identity.object;
         event.finding = finding.id;
         event.at = now;
-        event.state_after = FindingState::Open;
+        event.state_after = finding.state;
         event.klass = finding.klass;
         event.severity = finding.severity;
         event.reason = ReasonCode::FindingReopened;
@@ -649,39 +851,8 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
         AppendTimeline(event);
       }
       resolution_streak_[id] = 0;
-      if (finding.suppression.has_value() &&
-          finding.suppression_origin == SuppressionOrigin::Policy) {
-        const bool still_suppressed =
-            policy.FindSuppression(finding.identity.target, finding.identity.object,
-                                   finding.identity.path, finding.klass, finding.severity,
-                                   now) != nullptr;
-        if (!still_suppressed) {
-          finding.suppression.reset();
-          finding.suppression_origin = SuppressionOrigin::None;
-          finding.suppressed_by = ActorId{};
-          finding.suppression_reason.clear();
-          finding.suppression_expires_at.reset();
-          if (finding.state == FindingState::Suppressed) {
-            finding.state = finding.acknowledged_by.empty() ? FindingState::Open
-                                                            : FindingState::Acknowledged;
-          }
-          TimelineEntry event;
-          event.kind = TimelineEventKind::SuppressionExpired;
-          event.target = finding.identity.target;
-          event.object = finding.identity.object;
-          event.finding = finding.id;
-          event.at = now;
-          event.state_after = finding.state;
-          event.klass = finding.klass;
-          event.severity = finding.severity;
-          event.reason = ReasonCode::SuppressionExpired;
-          event.baseline_generation = finding.baseline_generation;
-          event.baseline_epoch = finding.baseline_epoch;
-          event.detail = "the governing suppression no longer applies";
-          finding.timeline.push_back(event);
-          AppendTimeline(event);
-        }
-      }
+      finding.resolution_confirmations = 0;
+      ApplyPolicySuppression(finding, policy, now, report);
       RecomputeSummary(finding);
       ++report.updated;
     }
@@ -723,7 +894,6 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
         finding.reason = ReasonCode::FindingReclassified;
         finding.last_evaluated = now;
         if (finding.group.is_set()) {
-          groups_to_drop.insert(finding.group);
           finding.group = GroupId{};
           finding.group_cause = RootCauseKind::None;
         }
@@ -742,21 +912,26 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
         event.detail = "the same location is now explained by a differently classified finding";
         finding.timeline.push_back(event);
         AppendTimeline(event);
+        RecomputeSummary(finding);
         ++report.superseded;
         continue;
       }
-      std::uint32_t& streak = resolution_streak_[id];
-      ++streak;
-      finding.resolution_confirmations = streak;
       const std::uint32_t required =
           outcome.resolution_confirmations == 0 ? 1 : outcome.resolution_confirmations;
-      if (streak >= required) {
+      const bool resolves = WouldResolve(finding, evaluation, required);
+      std::uint32_t& streak = resolution_streak_[id];
+      SnapshotId& counted = resolution_evidence_[id];
+      if (streak == 0 || evaluation.evidence.empty() || !(counted == evaluation.evidence)) {
+        ++streak;
+        counted = evaluation.evidence;
+      }
+      finding.resolution_confirmations = streak;
+      if (resolves) {
         finding.state = FindingState::Resolved;
         finding.reason = ReasonCode::FindingResolved;
         finding.resolved_at = now;
         finding.last_evaluated = now;
         if (finding.group.is_set()) {
-          groups_to_drop.insert(finding.group);
           finding.group = GroupId{};
           finding.group_cause = RootCauseKind::None;
         }
@@ -774,7 +949,7 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
         event.baseline_generation = finding.baseline_generation;
         event.baseline_epoch = finding.baseline_epoch;
         event.detail = BoundedDetail("fresh evidence agreed with intent for " +
-                                     std::to_string(streak) + " evaluation(s)");
+                                     std::to_string(streak) + " observation(s)");
         finding.timeline.push_back(event);
         AppendTimeline(event);
         ++report.resolved;
@@ -788,11 +963,7 @@ Status FindingLedger::ApplyEvaluation(const EvaluationOutcome& outcome,
     if (!status.ok()) {
       return status;
     }
-    for (const GroupId& group : groups_to_drop) {
-      groups_.erase(group);
-    }
   }
-
   static_cast<void>(ExpireSuppressions(now));
   revision_ = LedgerRevision::FromValue(revision_.value() + 1);
   TrimTimelineIfNeeded();
@@ -913,6 +1084,7 @@ Status FindingLedger::RefreshGroups(const TargetId& target, NdoTime now,
                                      assigned->second.ToShortHex());
         finding.timeline.push_back(event);
         AppendTimeline(event);
+        RecomputeSummary(finding);
       }
       continue;
     }
@@ -947,6 +1119,9 @@ Status FindingLedger::Suppress(FindingId finding, ActorId actor, std::string rea
   Finding& target = found->second;
   if (actor.empty() || !IsValidIdentityText(actor.str())) {
     return Status::Rejected(ReasonCode::EncodingMalformed, "suppression actor is invalid");
+  }
+  if (!IsValidUtf8(reason)) {
+    return Status::Rejected(ReasonCode::EncodingInvalidUtf8, "suppression reason is not UTF-8");
   }
   if (suppressions_active_ >= limits_.max_suppressions && !target.suppression.has_value()) {
     return Status::Limit(ReasonCode::LimitFieldsExceeded, "suppression count exceeds the envelope");
@@ -998,17 +1173,7 @@ Status FindingLedger::ClearSuppression(FindingId finding, ActorId actor, NdoTime
   if (!target.suppression.has_value()) {
     return Status::NotFound(ReasonCode::SuppressionNotFound, "the finding is not suppressed");
   }
-  target.suppression.reset();
-  target.suppression_origin = SuppressionOrigin::None;
-  target.suppressed_by = ActorId{};
-  target.suppression_reason.clear();
-  target.suppression_expires_at.reset();
-  if (suppressions_active_ > 0) {
-    --suppressions_active_;
-  }
-  if (target.state == FindingState::Suppressed) {
-    target.state = target.acknowledged_by.empty() ? FindingState::Open : FindingState::Acknowledged;
-  }
+  DropSuppression(target);
   TimelineEntry event;
   event.kind = TimelineEventKind::SuppressionCleared;
   event.target = target.identity.target;
@@ -1038,6 +1203,9 @@ Status FindingLedger::Acknowledge(FindingId finding, ActorId actor, std::string 
   Finding& target = found->second;
   if (actor.empty() || !IsValidIdentityText(actor.str())) {
     return Status::Rejected(ReasonCode::EncodingMalformed, "acknowledgement actor is invalid");
+  }
+  if (!IsValidUtf8(reason)) {
+    return Status::Rejected(ReasonCode::EncodingInvalidUtf8, "acknowledgement reason is not UTF-8");
   }
   target.acknowledged_by = actor;
   target.acknowledged_at = now;
@@ -1113,19 +1281,8 @@ std::size_t FindingLedger::ExpireSuppressions(NdoTime now) {
       continue;
     }
     const NdoTime expired_at = *finding.suppression_expires_at;
-    finding.suppression.reset();
-    finding.suppression_origin = SuppressionOrigin::None;
-    finding.suppressed_by = ActorId{};
-    finding.suppression_reason.clear();
-    finding.suppression_expires_at.reset();
-    if (suppressions_active_ > 0) {
-      --suppressions_active_;
-    }
+    DropSuppression(finding);
     ++suppressions_expired_;
-    if (finding.state == FindingState::Suppressed) {
-      finding.state = finding.acknowledged_by.empty() ? FindingState::Open
-                                                      : FindingState::Acknowledged;
-    }
     TimelineEntry event;
     event.kind = TimelineEventKind::SuppressionExpired;
     event.target = finding.identity.target;
@@ -1390,6 +1547,7 @@ Status FindingLedger::RestoreSuppressionSequence(std::uint64_t sequence) {
 void FindingLedger::AppendTimeline(TimelineEntry entry) {
   entry.sequence = NextTimelineSequence();
   global_timeline_.push_back(std::move(entry));
+  TrimTimelineIfNeeded();
 }
 
 void FindingLedger::RecordEvent(TimelineEntry entry) {

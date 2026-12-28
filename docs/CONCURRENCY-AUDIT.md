@@ -61,8 +61,8 @@ state takes the same exclusive lock it would need to write it.
 work:
 
 1. Under the lock: validate lifecycle, build an immutable `EvaluationInput`
-   (copies of baselines, retained snapshots and freshness verdicts), and
-   increment `active_evaluations_`.
+   (copies of the policy, baselines, retained snapshots and freshness verdicts),
+   number the evaluation, and increment `active_evaluations_`.
 2. Without the lock: compare every target, optionally on a bounded worker pool.
    The input is read-only and no shared state is touched.
 3. Under the lock again: decrement `active_evaluations_`, notify `idle_cv_`, and
@@ -74,7 +74,9 @@ Publication is refused, with the outcome discarded, when:
   `evaluations_cancelled` is incremented), or
 - the observatory stopped while the evaluation ran, or
 - the epoch or incarnation changed while the evaluation ran
-  (`FencedStaleEpoch`, counter `evaluations_fenced`).
+  (`FencedStaleEpoch`, counter `evaluations_fenced`), or
+- an evaluation that started later was applied first, or the ledger was replaced
+  by a recovered one (`FencedStaleSequence`, counter `evaluations_fenced`).
 
 Additionally, `FindingLedger::ApplyEvaluation` fences each target individually:
 if the committed baseline generation for a target is no longer the generation the

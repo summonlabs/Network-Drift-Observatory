@@ -79,13 +79,6 @@ EvidenceRef MakeRef(const EvidenceView& view) {
   return ref;
 }
 
-Value UintValue(std::uint64_t value) {
-  if (value <= 9223372036854775807ULL) {
-    return Value::MakeInt(static_cast<std::int64_t>(value));
-  }
-  return Value::MakeUint(value);
-}
-
 /// Reads the reserved applied-generation marker from an observed object.
 bool TryReadAppliedGeneration(const ObservedObject& object, IntentGeneration& out) {
   const auto parsed = FieldPath::TryParse(kAppliedGenerationPath, 4, 128);
@@ -121,6 +114,23 @@ bool IsReservedPath(const FieldPath& path) {
     return false;
   }
   return first.key.front() == '@';
+}
+
+// False for fields that are excluded from comparison: reserved ones, and those
+// that intent or policy classify as anything but managed. Sources may disagree
+// about them without that being drift.
+bool IsManagedField(const IntentBaseline& baseline, const ObservatoryPolicy& policy,
+                    const TargetId& target, const ObjectId& object, const FieldPath& path) {
+  if (IsReservedPath(path)) {
+    return false;
+  }
+  FieldComparability declared = FieldComparability::Managed;
+  if (const IntentObject* intended = baseline.FindObject(object); intended != nullptr) {
+    if (const auto field = intended->fields.find(path); field != intended->fields.end()) {
+      declared = field->second.comparability;
+    }
+  }
+  return policy.ClassifyField(target, object, path, declared) == FieldComparability::Managed;
 }
 
 bool ObjectFullyVisible(const EvidenceView& view, const ObjectId& id) {
@@ -418,6 +428,7 @@ TargetEvaluation CompareTarget(const TargetComparisonInput& input, const Observa
   }
 
   const EvidenceView& primary = views.front();
+  evaluation.evidence = primary.snapshot->snapshot_id;
   AppendTrace(evaluation, std::string("primary source: ") + primary.snapshot->source.str());
   AppendTrace(evaluation, std::string("baseline generation: ") +
                               std::to_string(baseline.generation.value()));
@@ -446,6 +457,9 @@ TargetEvaluation CompareTarget(const TargetComparisonInput& input, const Observa
       const EvidenceView& rhs = views[second];
       const Digest qualifier = ConflictQualifier(lhs.snapshot->source, rhs.snapshot->source);
       for (const auto& object_entry : lhs.snapshot->objects) {
+        if (IsReservedObjectId(object_entry.first)) {
+          continue;
+        }
         const ObservedObject* other = rhs.snapshot->FindObject(object_entry.first);
         if (other == nullptr) {
           continue;
@@ -477,7 +491,9 @@ TargetEvaluation CompareTarget(const TargetComparisonInput& input, const Observa
           }
           const ValueRelation relation =
               RelateValues(field_entry.second, other_field->second, policy.numeric_equivalence);
-          if (relation != ValueRelation::Different) {
+          if (relation != ValueRelation::Different ||
+              !IsManagedField(baseline, policy, input.target, object_entry.first,
+                              field_entry.first)) {
             continue;
           }
           FindingDraft draft = MakeDraft(input.target, object_entry.first, field_entry.first,
@@ -560,6 +576,23 @@ TargetEvaluation CompareTarget(const TargetComparisonInput& input, const Observa
       draft.observed = Value::MakeString("present");
       draft.rationale.push_back("intent forbids this object");
       draft.rationale.push_back("fresh evidence reports it present");
+      AttachEvidence(draft, primary, limits);
+      evaluation.drafts.push_back(std::move(draft));
+      continue;
+    } else if (presence == ObjectPresence::Unknown ||
+               (observed == nullptr && policy.require_absence_authority &&
+                !primary.absence_authority)) {
+      // Nobody saw that the object is gone, so the target cannot be called
+      // compliant.
+      FindingDraft draft = MakeDraft(input.target, object_id, FieldPath{}, DriftClass::Unknown,
+                                     baseline, policy);
+      draft.reason = presence != ObjectPresence::Unknown
+                         ? ReasonCode::ObservationSourceCannotAssertAbsence
+                     : primary.snapshot->declares_unobserved(object_id)
+                         ? ReasonCode::ObservationCoveragePartial
+                         : ReasonCode::ObservationCoverageUnknown;
+      draft.rationale.push_back("intent forbids this object and the primary source cannot tell "
+                                "whether it exists");
       AttachEvidence(draft, primary, limits);
       evaluation.drafts.push_back(std::move(draft));
       continue;
@@ -659,6 +692,9 @@ TargetEvaluation CompareTarget(const TargetComparisonInput& input, const Observa
       if (intended_object.fields.find(field_entry.first) != intended_object.fields.end()) {
         continue;
       }
+      if (!IsManagedField(baseline, policy, input.target, object_id, field_entry.first)) {
+        continue;
+      }
       FindingDraft draft = MakeDraft(input.target, object_id, field_entry.first,
                                      DriftClass::FieldUnexpected, baseline, policy);
       draft.reason = ReasonCode::ClassifiedFieldUnexpected;
@@ -703,8 +739,10 @@ TargetEvaluation CompareTarget(const TargetComparisonInput& input, const Observa
       }
     }
     if (has_deviation) {
-      const bool partial = scan.any_matches_baseline;
-      const bool regressed = !partial && !scan.applied.empty() &&
+      // Partial means that something else was applied elsewhere. When every
+      // object reports the intended generation, the value is simply wrong.
+      const bool partial = scan.any_matches_baseline && scan.applied.size() > 1;
+      const bool regressed = !scan.any_matches_baseline && !scan.applied.empty() &&
                              scan.applied.back() != baseline.generation.value();
       if (partial || regressed) {
         const Digest qualifier =

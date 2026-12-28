@@ -18,8 +18,10 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -71,7 +73,8 @@ void PrintUsage() {
       "  --json             emit compact JSON instead of indented JSON\n"
       "\n"
       "query filters:\n"
-      "  --target T --object O --class C --severity S --min-severity S --state S\n"
+      "  --target T --object O --class C --severity S --min-severity S\n"
+      "  --state-filter S\n"
       "  --generation N --group HEX --source S --min-freshness F --root-cause C\n"
       "  --min-age SECONDS --max-age SECONDS --limit N --offset N --order O\n"
       "  --include-resolved --include-superseded --include-retired\n"
@@ -129,6 +132,39 @@ bool NeedsValue(std::string_view name) {
          name == "--root-cause" || name == "--finding" || name == "--actor" || name == "--reason" ||
          name == "--hours" || name == "--now" || name == "--epoch" || name == "--incarnation" ||
          name == "--port" || name == "--bind" || name == "--task";
+}
+
+// std::stoull takes "-1", "4x" and values that do not fit where they go.
+std::uint64_t ToCount(const std::string& text, std::uint64_t bound) {
+  if (text.empty() || text.size() > 20) {
+    throw std::invalid_argument("not a number");
+  }
+  std::uint64_t value = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') {
+      throw std::invalid_argument("not a number");
+    }
+    const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+    if (value > (bound - digit) / 10 || digit > bound) {
+      throw std::out_of_range("the number is too large");
+    }
+    value = value * 10 + digit;
+  }
+  return value;
+}
+
+// Seconds that still fit when they are counted in nanoseconds.
+std::int64_t ToSeconds(const std::string& text) {
+  return static_cast<std::int64_t>(ToCount(text, 9223372036ULL));
+}
+
+double ToHours(const std::string& text) {
+  std::size_t used = 0;
+  const double hours = std::stod(text, &used);
+  if (used != text.size() || !(hours > 0.0 && hours <= 876000.0)) {
+    throw std::out_of_range("the duration is not usable");
+  }
+  return hours;
 }
 
 bool ParseOptions(int argc, char** argv, Options& options) {
@@ -219,27 +255,29 @@ bool ParseOptions(int argc, char** argv, Options& options) {
         } else if (name == "--task") {
         options.task = value;
       } else if (name == "--generation") {
-        options.generation = std::stoull(value);
+        options.generation = ToCount(value, std::numeric_limits<std::uint64_t>::max());
       } else if (name == "--min-age") {
-        options.min_age_seconds = std::stoll(value);
+        options.min_age_seconds = ToSeconds(value);
       } else if (name == "--max-age") {
-        options.max_age_seconds = std::stoll(value);
+        options.max_age_seconds = ToSeconds(value);
       } else if (name == "--now") {
-        options.now_seconds = std::stoll(value);
+        options.now_seconds = ToSeconds(value);
       } else if (name == "--hours") {
-        options.hours = std::stod(value);
+        options.hours = ToHours(value);
       } else if (name == "--epoch") {
-        options.epoch = std::stoull(value);
+        options.epoch = ToCount(value, std::numeric_limits<std::uint64_t>::max());
       } else if (name == "--incarnation") {
-        options.incarnation = std::stoull(value);
+        options.incarnation = ToCount(value, std::numeric_limits<std::uint64_t>::max());
       } else if (name == "--port") {
-        options.port = static_cast<std::uint16_t>(std::stoul(value));
+        options.port = static_cast<std::uint16_t>(ToCount(value, 65535));
       } else if (name == "--bind") {
         options.bind_address = value;
       } else if (name == "--limit") {
-        options.limit = static_cast<std::size_t>(std::stoull(value));
+        options.limit = static_cast<std::size_t>(
+            ToCount(value, std::numeric_limits<std::size_t>::max()));
       } else if (name == "--offset") {
-        options.offset = static_cast<std::size_t>(std::stoull(value));
+        options.offset = static_cast<std::size_t>(
+            ToCount(value, std::numeric_limits<std::size_t>::max()));
       }
     } catch (const std::exception&) {
       std::cerr << "option value is not a number: " << name << " " << value << "\n";
@@ -764,6 +802,7 @@ int main(int argc, char** argv) {
     }
     spec.include_resolved = options.include_resolved;
     spec.include_superseded = options.include_superseded;
+    spec.include_retired = options.include_retired;
     spec.include_suppressed = options.include_suppressed;
     spec.max_findings = options.limit;
     std::string text;

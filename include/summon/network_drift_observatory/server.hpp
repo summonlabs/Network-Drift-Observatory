@@ -124,6 +124,11 @@ class NDO_API ObservationServer {
   Status ReadFrame(Socket& socket, FrameHeader& header, std::vector<std::uint8_t>& payload);
   bool FenceSnapshot(const SourceId& source, FabricEpoch epoch, Incarnation incarnation,
                      SourceSequence sequence, const Digest& digest, ReasonCode& reason);
+  /// Moves the mark of a source. Called only for a snapshot that was admitted.
+  void AdvanceFence(const SourceId& source, FabricEpoch epoch, Incarnation incarnation,
+                    SourceSequence sequence, const Digest& digest);
+  /// True while no newer epoch or incarnation of the session's source greeted.
+  bool HoldsAuthority(const SessionContext& context) const;
 
   /// One accepted session: the socket, its completion flag and its thread.
   /// A session slot is removed by whichever thread observes its completion, so

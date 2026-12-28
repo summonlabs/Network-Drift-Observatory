@@ -308,7 +308,6 @@ void HashValue(Sha256& hasher, const Value& value, std::size_t depth) {
 
 std::size_t CountNodes(const Value& value, std::size_t depth);
 std::size_t CountDepth(const Value& value, std::size_t depth);
-std::size_t CountBytes(const Value& value, std::size_t depth);
 
 std::size_t CountNodes(const Value& value, std::size_t depth) {
   if (depth > kHardRecursionLimit) {
@@ -460,7 +459,7 @@ std::string Value::ToDisplayText(std::size_t max_bytes) const {
   if (text.size() <= max_bytes) {
     return text;
   }
-  text.resize(max_bytes);
+  text.resize(Utf8PrefixLength(text, max_bytes));
   text.append("...");
   return text;
 }
@@ -686,6 +685,17 @@ ValueRelation RelateValuesAt(const Value& lhs, const Value& rhs, NumericEquivale
 ValueRelation RelateValues(const Value& lhs, const Value& rhs,
                            NumericEquivalence equivalence) noexcept {
   return RelateValuesAt(lhs, rhs, equivalence, 0);
+}
+
+std::size_t Utf8PrefixLength(std::string_view text, std::size_t max_bytes) noexcept {
+  if (text.size() <= max_bytes) {
+    return text.size();
+  }
+  std::size_t length = max_bytes;
+  while (length > 0 && (static_cast<unsigned char>(text[length]) & 0xC0u) == 0x80u) {
+    --length;
+  }
+  return length;
 }
 
 bool IsValidUtf8(std::string_view text) noexcept {

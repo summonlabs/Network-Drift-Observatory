@@ -36,6 +36,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 if(NDO_BUILD_SHARED)
   set(NDO_LIBRARY_TYPE SHARED)
+  if(WIN32)
+    # Windows looks for a library next to the program that needs it.
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  endif()
 else()
   set(NDO_LIBRARY_TYPE STATIC)
 endif()
@@ -77,7 +81,11 @@ target_include_directories(network_drift_observatory
 
 target_compile_features(network_drift_observatory PUBLIC cxx_std_20)
 
-if(NDO_BUILD_SHARED)
+if(NDO_BUILD_SHARED AND WIN32)
+  # The public types hold standard library members, which MSVC refuses to export
+  # one class at a time (C4251). The whole library is exported instead.
+  set_target_properties(network_drift_observatory PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+elseif(NDO_BUILD_SHARED)
   target_compile_definitions(network_drift_observatory
     PUBLIC NDO_SHARED
     PRIVATE NDO_BUILDING_LIBRARY)
@@ -100,12 +108,16 @@ if(MSVC)
     list(APPEND NDO_WARNINGS /WX)
   endif()
   add_compile_options(${NDO_WARNINGS})
+  # The library target exists already, so the line above does not reach it.
+  target_compile_options(network_drift_observatory PRIVATE ${NDO_WARNINGS})
 else()
   set(NDO_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   if(NDO_WARNINGS_AS_ERRORS)
     list(APPEND NDO_WARNINGS -Werror)
   endif()
   add_compile_options(${NDO_WARNINGS})
+  # The library target exists already, so the line above does not reach it.
+  target_compile_options(network_drift_observatory PRIVATE ${NDO_WARNINGS})
 endif()
 
 if(NDO_ENABLE_SANITIZERS)

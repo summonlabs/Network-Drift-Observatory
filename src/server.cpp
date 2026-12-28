@@ -20,7 +20,6 @@ namespace {
 
 /// Upper bound on the number of frames one session may have outstanding. A
 /// client that pipelines more than this is refused instead of buffered.
-constexpr std::size_t kMaxPipelinedFrames = 8;
 
 }  // namespace
 
@@ -168,6 +167,7 @@ void ObservationServer::AcceptLoop() {
     ReapFinishedSessions();
     const std::uint64_t session_id = next_session_id_.fetch_add(1);
     bool refused = false;
+    std::size_t active = 0;
     {
       std::lock_guard<std::mutex> lock(sessions_mutex_);
       if (sessions_.size() >= config_.limits.max_sessions) {
@@ -177,6 +177,7 @@ void ObservationServer::AcceptLoop() {
         slot.socket = std::make_shared<Socket>(std::move(socket));
         slot.done = std::make_shared<std::atomic<bool>>(false);
         sessions_.emplace(session_id, std::move(slot));
+        active = sessions_.size();
       }
     }
     if (refused) {
@@ -212,8 +213,8 @@ void ObservationServer::AcceptLoop() {
     {
       std::lock_guard<std::mutex> lock(stats_mutex_);
       ++stats_.sessions_accepted;
-      if (stats_.active_sessions + 1 > stats_.high_water_sessions) {
-        stats_.high_water_sessions = stats_.active_sessions + 1;
+      if (active > stats_.high_water_sessions) {
+        stats_.high_water_sessions = active;
       }
     }
     std::shared_ptr<Socket> session_socket;
@@ -234,7 +235,7 @@ void ObservationServer::AcceptLoop() {
         }
         session_socket->Close();
         done->store(true);
-        std::lock_guard<std::mutex> lock(stats_mutex_);
+        std::lock_guard<std::mutex> stats_lock(stats_mutex_);
         ++stats_.sessions_closed;
         sessions_cv_.notify_all();
       });
@@ -257,8 +258,7 @@ void ObservationServer::SessionLoop(Socket& socket, std::uint64_t session_id) {
         // The peer closed the session; nothing to report back.
         break;
       }
-      if (read_status.reason == ReasonCode::WireSessionIdleExpired ||
-          read_status.reason == ReasonCode::WireFrameTruncated) {
+      if (read_status.reason == ReasonCode::WireSessionIdleExpired) {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         ++stats_.idle_expired;
       }
@@ -371,6 +371,11 @@ Status ObservationServer::HandleFrame(Socket& socket, FrameHeader header,
 
 Status ObservationServer::HandleHello(Socket& socket, const std::vector<std::uint8_t>& payload,
                                       SessionContext& context) {
+  if (context.handshaken) {
+    SendError(socket, ReasonCode::WireHandshakeRejected,
+              "the session has already greeted with its source");
+    return Status::Rejected(ReasonCode::WireHandshakeRejected, "repeated greeting");
+  }
   Value document;
   Status status = ParseJson(std::string_view(reinterpret_cast<const char*>(payload.data()),
                                              payload.size()),
@@ -394,52 +399,32 @@ Status ObservationServer::HandleHello(Socket& socket, const std::vector<std::uin
 
   // Fence the source authority: a restarted process must never be able to
   // resume publishing under the incarnation of the process it replaced.
+  // A source gets its fence only when it is taken in: a refused greeting leaves
+  // nothing behind.
+  const auto check_fence = [this, &hello, &ack]() {
+    const auto found = fences_.find(hello.source);
+    if (found == fences_.end()) {
+      return true;
+    }
+    if (hello.epoch < found->second.epoch) {
+      ack.reason = ReasonCode::FencedStaleEpoch;
+      ack.detail = "the source epoch precedes the fenced epoch";
+      return false;
+    }
+    if (hello.incarnation < found->second.incarnation) {
+      ack.reason = ReasonCode::FencedStaleIncarnation;
+      ack.detail = "the source incarnation precedes the fenced incarnation";
+      return false;
+    }
+    return true;
+  };
+  bool fenced = false;
   {
     std::lock_guard<std::mutex> lock(fence_mutex_);
-    const auto found = fences_.find(hello.source);
-    if (found != fences_.end()) {
-      if (hello.epoch < found->second.epoch) {
-        ack.accepted = false;
-        ack.reason = ReasonCode::FencedStaleEpoch;
-        ack.detail = "the source epoch precedes the fenced epoch";
-      } else if (hello.epoch == found->second.epoch &&
-                 hello.incarnation < found->second.incarnation) {
-        ack.accepted = false;
-        ack.reason = ReasonCode::FencedStaleIncarnation;
-        ack.detail = "the source incarnation precedes the fenced incarnation";
-      }
-    }
-    if (ack.accepted || ack.reason == ReasonCode::None) {
-      SourceFence& fence = fences_[hello.source];
-      if (!fence.source.str().empty() && hello.incarnation < fence.incarnation) {
-        ack.accepted = false;
-        ack.reason = ReasonCode::FencedStaleIncarnation;
-        ack.detail = "the source incarnation precedes the fenced incarnation";
-      } else {
-        // The greeting establishes which authority may publish. The sequence
-        // high-water mark is established by the first accepted snapshot, not by
-        // the greeting, so reconnecting never fences the publisher's own work.
-        const bool new_incarnation =
-            !fence.source.str().empty() && hello.incarnation > fence.incarnation;
-        fence.source = hello.source;
-        fence.epoch = hello.epoch;
-        fence.incarnation = hello.incarnation;
-        if (new_incarnation) {
-          // A restarted process numbers its observations from the beginning, so
-          // the sequence mark belongs to the incarnation that set it.
-          fence.sequence = SourceSequence{};
-          fence.content_digest = Digest{};
-        }
-        ack.accepted = true;
-        ack.reason = ReasonCode::None;
-      }
-    } else {
-      std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-      ++stats_.stale_fenced;
-    }
+    fenced = !check_fence();
   }
-
-  if (ack.accepted) {
+  ack.accepted = false;
+  if (!fenced) {
     SourceDescriptor descriptor;
     descriptor.id = hello.source;
     descriptor.capabilities = hello.capabilities;
@@ -450,12 +435,29 @@ Status ObservationServer::HandleHello(Socket& socket, const std::vector<std::uin
     descriptor.evidence = hello.capabilities.evidence;
     const Status registration = observatory_.RegisterSource(descriptor);
     if (!registration.ok()) {
-      ack.accepted = false;
       ack.reason = registration.reason;
       ack.detail = registration.detail;
+    } else {
+      std::lock_guard<std::mutex> lock(fence_mutex_);
+      fenced = !check_fence();   // a newer incarnation may have greeted meanwhile
+      if (!fenced) {
+        SourceFence& fence = fences_[hello.source];
+        if (hello.incarnation > fence.incarnation) {
+          fence.sequence = SourceSequence{};
+          fence.content_digest = Digest{};
+        }
+        fence.source = hello.source;
+        fence.epoch = hello.epoch;
+        fence.incarnation = hello.incarnation;
+        ack.accepted = true;
+        ack.reason = ReasonCode::None;
+      }
     }
   }
-
+  if (fenced) {
+    std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+    ++stats_.stale_fenced;
+  }
   status = SendFrame(socket, FrameType::HelloAck, 0, 0, EncodeHelloAck(ack));
   if (!status.ok()) {
     return status;
@@ -535,8 +537,12 @@ Status ObservationServer::HandleSnapshot(Socket& socket, const std::vector<std::
     return Status(StatusCode::Ok, ReasonCode::None);
   }
 
+  const SourceSequence sequence = snapshot.sequence;
   ObservationAdmission admission;
   const Status ingest = observatory_.IngestObservation(std::move(snapshot), admission);
+  if (ingest.ok()) {
+    AdvanceFence(context.source, context.epoch, context.incarnation, sequence, digest);
+  }
   ack.accepted = ingest.ok();
   ack.reason = ingest.ok() ? ReasonCode::None : ingest.reason;
   ack.detail = ingest.detail;
@@ -574,6 +580,14 @@ Status ObservationServer::HandleIntent(Socket& socket, const std::vector<std::ui
     return Status(StatusCode::Ok, ReasonCode::None);
   }
   ack.generation = intent.generation;
+  if (!HoldsAuthority(context)) {
+    ack.reason = ReasonCode::FencedStaleIncarnation;
+    ack.detail = "a newer incarnation of this source has taken over";
+    SendFrame(socket, FrameType::IntentAck, 0, 0, EncodeAck(ack));
+    std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+    ++stats_.stale_fenced;
+    return Status(StatusCode::Ok, ReasonCode::None);
+  }
   IntentCommitReport report;
   const Status committed = observatory_.PublishIntent(intent, report);
   ack.accepted = committed.ok();
@@ -593,41 +607,20 @@ bool ObservationServer::FenceSnapshot(const SourceId& source, FabricEpoch epoch,
                                       Incarnation incarnation, SourceSequence sequence,
                                       const Digest& digest, ReasonCode& reason) {
   std::lock_guard<std::mutex> lock(fence_mutex_);
-  SourceFence& fence = fences_[source];
-  if (fence.source.str().empty()) {
-    fence.source = source;
-    fence.epoch = epoch;
-    fence.incarnation = incarnation;
-    fence.sequence = sequence;
-    fence.content_digest = digest;
+  const auto found = fences_.find(source);
+  if (found == fences_.end()) {
     return true;
   }
-
-  // Authority first: a frame from another epoch or incarnation may only be
-  // accepted when it is strictly newer, and a stale authority must never be
-  // able to move the high-water mark.
-  if (!(epoch == fence.epoch) || !(incarnation == fence.incarnation)) {
-    if (epoch < fence.epoch) {
-      reason = ReasonCode::FencedStaleEpoch;
-      return false;
-    }
-    if (epoch == fence.epoch && incarnation < fence.incarnation) {
-      reason = ReasonCode::FencedStaleIncarnation;
-      return false;
-    }
-    // A strictly newer authority takes over the mark.
-    fence.epoch = epoch;
-    fence.incarnation = incarnation;
-    fence.sequence = sequence;
-    fence.content_digest = digest;
-    return true;
+  const SourceFence& fence = found->second;
+  if (epoch < fence.epoch) {
+    reason = ReasonCode::FencedStaleEpoch;
+    return false;
   }
-
-  // Same authority: the sequence only moves forward, and a repeat must be the
-  // same observation.
-  if (!fence.sequence.is_set() && !fence.content_digest.is_set()) {
-    fence.sequence = sequence;
-    fence.content_digest = digest;
+  if (incarnation < fence.incarnation) {
+    reason = ReasonCode::FencedStaleIncarnation;
+    return false;
+  }
+  if (epoch > fence.epoch || incarnation > fence.incarnation || !fence.sequence.is_set()) {
     return true;
   }
   if (sequence < fence.sequence) {
@@ -638,11 +631,29 @@ bool ObservationServer::FenceSnapshot(const SourceId& source, FabricEpoch epoch,
     reason = ReasonCode::ObservationDuplicateConflicting;
     return false;
   }
-  if (sequence > fence.sequence) {
-    fence.sequence = sequence;
-    fence.content_digest = digest;
-  }
   return true;
+}
+
+void ObservationServer::AdvanceFence(const SourceId& source, FabricEpoch epoch,
+                                     Incarnation incarnation, SourceSequence sequence,
+                                     const Digest& digest) {
+  std::lock_guard<std::mutex> lock(fence_mutex_);
+  const auto found = fences_.find(source);
+  if (found == fences_.end() || !(found->second.epoch == epoch) ||
+      !(found->second.incarnation == incarnation)) {
+    return;  // another incarnation took over in the meantime
+  }
+  if (!found->second.sequence.is_set() || sequence > found->second.sequence) {
+    found->second.sequence = sequence;
+    found->second.content_digest = digest;
+  }
+}
+
+bool ObservationServer::HoldsAuthority(const SessionContext& context) const {
+  std::lock_guard<std::mutex> lock(fence_mutex_);
+  const auto found = fences_.find(context.source);
+  return found == fences_.end() || (found->second.epoch == context.epoch &&
+                                    found->second.incarnation == context.incarnation);
 }
 
 Status ObservationServer::ServeSingleSession() {

@@ -54,6 +54,7 @@ struct NDO_API ReportSpec {
   std::optional<TargetId> target;
   bool include_resolved{false};
   bool include_superseded{false};
+  bool include_retired{false};
   bool include_suppressed{true};
   bool include_timeline{true};
   bool include_evidence{true};

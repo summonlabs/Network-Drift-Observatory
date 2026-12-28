@@ -331,7 +331,7 @@ ndo_cli intent-commit --file FILE [--state FILE] [--evaluate]
 ndo_cli observe       --file FILE [--state FILE] [--evaluate]
 ndo_cli evaluate      [--state FILE] [--json]
 ndo_cli query         [--target T] [--object O] [--class C] [--severity S]
-                      [--min-severity S] [--state S] [--generation N] [--group HEX]
+                      [--min-severity S] [--state-filter S] [--generation N] [--group HEX]
                       [--source S] [--min-freshness F] [--root-cause C]
                       [--min-age SECONDS] [--max-age SECONDS] [--limit N]
                       [--offset N] [--order O] [--include-resolved]
@@ -449,8 +449,10 @@ is the proof that the exported package is usable from outside this build tree.
 
 ## Validation
 
-Fourteen suites run under CTest. No suite uses a timeout or a watchdog: a hanging
-test is treated as a defect, not as something to hide behind a timer.
+Fourteen suites run under CTest, and next to them the suites in `tests/contract`,
+which hold one case for each promise that was once broken. No suite uses a
+timeout or a watchdog: a hanging test is treated as a defect, not as something to
+hide behind a timer.
 
 | Suite | What it proves |
 | --- | --- |

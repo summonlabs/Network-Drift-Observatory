@@ -26,6 +26,7 @@ endif()
 
 execute_process(
   COMMAND ${CMAKE_COMMAND} -S "${NDO_CONSUMER_DIR}" -B "${NDO_BUILD_DIR}"
+          -G "${NDO_GENERATOR}" "-DCMAKE_CXX_COMPILER=${NDO_CXX_COMPILER}"
           -DCMAKE_PREFIX_PATH=${NDO_INSTALL_DIR}
           -DCMAKE_BUILD_TYPE=${NDO_CTEST_CONFIG}
   RESULT_VARIABLE configure_result
@@ -52,6 +53,10 @@ if(NOT NDO_CONSUMER_EXE)
   message(FATAL_ERROR "the downstream consumer executable was not produced")
 endif()
 
+if(WIN32)
+  # A shared library is installed next to the tools.
+  set(ENV{PATH} "${NDO_INSTALL_DIR}/bin;$ENV{PATH}")
+endif()
 execute_process(
   COMMAND "${NDO_CONSUMER_EXE}"
   RESULT_VARIABLE run_result

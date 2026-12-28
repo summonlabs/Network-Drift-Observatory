@@ -337,7 +337,7 @@ NDO_TEST(CorruptLedgersAreRefusedWithoutPartialRecovery) {
   attempt(magic, ndo::ReasonCode::LedgerHeaderInvalid);
 
   // A truncated file is refused.
-  std::vector<std::uint8_t> truncated(bytes.begin(), bytes.begin() + bytes.size() / 2);
+  std::vector<std::uint8_t> truncated(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(bytes.size() / 2));
   attempt(truncated, ndo::ReasonCode::LedgerTruncated);
 
   // Trailing bytes beyond the declared payload are refused.

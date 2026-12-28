@@ -68,23 +68,6 @@ Status DecodeFieldPath(const Value::Map& map, const RuntimeLimits& limits, const
   return Status(StatusCode::Ok, ReasonCode::None);
 }
 
-Status DecodeIdentity(const Value::Map& map, std::string_view name, const char* what, bool required,
-                      std::string& out) {
-  const Value* member = FindMember(map, name);
-  if (member == nullptr) {
-    if (required) {
-      return MemberError(what, name, "missing required member");
-    }
-    return Status(StatusCode::Ok, ReasonCode::None);
-  }
-  const std::string* text = member->as_string();
-  if (text == nullptr) {
-    return MemberError(what, name, "must be a string");
-  }
-  out = *text;
-  return Status(StatusCode::Ok, ReasonCode::None);
-}
-
 }  // namespace
 
 Value EncodeIntentDocument(const IntentGenerationDocument& document) {
@@ -292,9 +275,15 @@ Status DecodeIntentDocument(const Value& value, const RuntimeLimits& limits,
         }
         field.comparability = parsed;
       }
-      object.fields.emplace(field.path, std::move(field));
+      const FieldPath path = field.path;
+      if (!object.fields.emplace(path, std::move(field)).second) {
+        return detail::DuplicateEntry("intent document.field", path.ToText());
+      }
     }
-    document.objects.emplace(object.id, std::move(object));
+    const ObjectId object_id = object.id;
+    if (!document.objects.emplace(object_id, std::move(object)).second) {
+      return detail::DuplicateEntry("intent document.object", object_id.str());
+    }
   }
   status = document.Validate(limits);
   if (!status.ok()) {
@@ -587,9 +576,14 @@ Status DecodeObservationDocument(const Value& value, const RuntimeLimits& limits
       if (raw == nullptr) {
         return MemberError("observation document.field", "value", "missing required member");
       }
-      object.fields.emplace(path, *raw);
+      if (!object.fields.emplace(path, *raw).second) {
+        return detail::DuplicateEntry("observation document.field", path.ToText());
+      }
     }
-    snapshot.objects.emplace(object.id, std::move(object));
+    const ObjectId object_id = object.id;
+    if (!snapshot.objects.emplace(object_id, std::move(object)).second) {
+      return detail::DuplicateEntry("observation document.object", object_id.str());
+    }
   }
 
   const Digest digest = snapshot.ComputeContentDigest();

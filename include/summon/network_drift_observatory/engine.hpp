@@ -197,6 +197,11 @@ class NDO_API Observatory {
     Incarnation incarnation;
     PolicyId policy;
     Digest policy_digest;
+    /// The policy the digest names. The live one may be replaced while the
+    /// evaluation runs.
+    ObservatoryPolicy rules;
+    /// Which ledger the evidence was copied from.
+    std::uint64_t ledger_generation{0};
     std::uint32_t resolution_confirmations{1};
     std::uint64_t sequence{0};
     std::vector<TargetComparisonInput> targets;
@@ -220,6 +225,10 @@ class NDO_API Observatory {
   std::map<SourceId, SourceDescriptor> sources_;
   std::atomic<std::uint64_t> timeline_sequence_{0};
   std::uint64_t evaluation_sequence_{0};
+  /// The newest evaluation that was applied, and how often the ledger was
+  /// replaced by a recovered one.
+  std::uint64_t applied_sequence_{0};
+  std::uint64_t ledger_generation_{0};
   bool started_{false};
   std::atomic<bool> cancelled_{false};
   std::atomic<bool> stopping_{false};

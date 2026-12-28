@@ -202,7 +202,7 @@ std::string ExplainFinding(const Finding& finding) {
   text.append(std::to_string(finding.reopen_count));
   text.append(" time(s)");
   if (text.size() > 1024) {
-    text.resize(1024);
+    text.resize(Utf8PrefixLength(text, 1024));
     text.append("...");
   }
   return text;

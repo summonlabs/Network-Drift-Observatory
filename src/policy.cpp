@@ -262,6 +262,9 @@ Status ObservatoryPolicy::Validate(const RuntimeLimits& limits) const {
     if (rule.author.empty()) {
       return Status::Rejected(ReasonCode::EncodingMalformed, "suppression author is invalid");
     }
+    if (!IsValidUtf8(rule.reason)) {
+      return Status::Rejected(ReasonCode::EncodingInvalidUtf8, "suppression reason is not UTF-8");
+    }
   }
   for (const SourceId& source : source_priority) {
     if (source.empty() || !IsValidIdentityText(source.str())) {
@@ -295,18 +298,9 @@ std::int64_t ObservatoryPolicy::TtlFor(const TargetId& target, const ObjectId& o
 
 Severity ObservatoryPolicy::SeverityFor(const TargetId& target, const ObjectId& object,
                                         const FieldPath& path, DriftClass klass) const noexcept {
-  Severity severity = default_severity;
-  int best = -1;
-  for (const SeverityRule& rule : severity_rules) {
-    if (!rule.selector.Matches(target, object, path)) {
-      continue;
-    }
-    if (rule.klass.has_value() && !(*rule.klass == klass)) {
-      continue;
-    }
-    if (rule.min_severity.has_value() && SeverityRank(severity) < SeverityRank(*rule.min_severity)) {
-      continue;
-    }
+  // Broader rules first, whatever their place in the document: a rule that asks
+  // for a minimum severity asks for the one the broader rules arrived at.
+  const auto specificity_of = [](const SeverityRule& rule) {
     int specificity = SelectorSpecificity(rule.selector) * 4;
     if (rule.klass.has_value()) {
       specificity += 1;
@@ -314,8 +308,29 @@ Severity ObservatoryPolicy::SeverityFor(const TargetId& target, const ObjectId& 
     if (rule.min_severity.has_value()) {
       specificity += 1;
     }
-    if (specificity >= best) {
-      best = specificity;
+    return specificity;
+  };
+  Severity severity = default_severity;
+  int level = -1;
+  for (;;) {
+    int next = -1;
+    for (const SeverityRule& rule : severity_rules) {
+      const int specificity = specificity_of(rule);
+      if (specificity > level && (next < 0 || specificity < next)) {
+        next = specificity;
+      }
+    }
+    if (next < 0) {
+      break;
+    }
+    level = next;
+    for (const SeverityRule& rule : severity_rules) {
+      if (specificity_of(rule) != level || !rule.selector.Matches(target, object, path) ||
+          (rule.klass.has_value() && !(*rule.klass == klass)) ||
+          (rule.min_severity.has_value() &&
+           SeverityRank(severity) < SeverityRank(*rule.min_severity))) {
+        continue;
+      }
       severity = rule.severity;
     }
   }

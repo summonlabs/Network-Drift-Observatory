@@ -14,6 +14,7 @@
 
 #include <compare>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -197,6 +198,11 @@ class NDO_API FindingLedger {
   /// transitions that belong to no single finding.
   void RecordEvent(TimelineEntry entry);
 
+  /// Retires the intent-missing findings of targets that policy no longer
+  /// requires. Nothing evaluates such a target any more, so nothing else would
+  /// ever end them.
+  std::size_t RetireUnrequiredTargets(const std::vector<TargetId>& required, NdoTime now);
+
   /// Assigns the next global timeline sequence. Deterministic per ledger.
   NDO_NODISCARD std::uint64_t NextTimelineSequence() noexcept { return ++timeline_sequence_; }
   NDO_NODISCARD std::uint64_t timeline_sequence() const noexcept { return timeline_sequence_; }
@@ -215,6 +221,17 @@ class NDO_API FindingLedger {
     }
   };
 
+  /// True when one more target or source may be tracked.
+  NDO_NODISCARD Status CheckTrackedBounds(const TargetId& target, const SourceId* source) const;
+  /// The number of root-cause groups the ledger would hold after this outcome.
+  NDO_NODISCARD std::size_t GroupsAfter(const EvaluationOutcome& outcome,
+                                        const std::vector<bool>& accepted) const;
+  /// True when agreeing evidence would resolve this finding, counting it.
+  NDO_NODISCARD bool WouldResolve(const Finding& finding, const TargetEvaluation& evaluation,
+                                  std::uint32_t required) const;
+  void ApplyPolicySuppression(Finding& finding, const ObservatoryPolicy& policy, NdoTime now,
+                              LedgerApplyReport& report);
+  void DropSuppression(Finding& finding);
   void AppendTimeline(TimelineEntry entry);
   void TrimTimelineIfNeeded();
   Status RefreshGroups(const TargetId& target, NdoTime now, LedgerApplyReport& report);
@@ -229,9 +246,12 @@ class NDO_API FindingLedger {
   std::map<SourceWindowKey, std::vector<RetainedObservation>> windows_;
   std::map<FindingId, Finding> findings_;
   std::map<GroupId, RootCauseGroup> groups_;
-  std::vector<TimelineEntry> global_timeline_;
+  std::deque<TimelineEntry> global_timeline_;
   /// Consecutive fresh agreements per finding, used for resolution.
   std::map<FindingId, std::uint32_t> resolution_streak_;
+  /// The observation that was counted last for each finding. Looking at one
+  /// observation twice does not make two of it.
+  std::map<FindingId, SnapshotId> resolution_evidence_;
   std::size_t suppressions_active_{0};
   std::size_t suppressions_expired_{0};
 };

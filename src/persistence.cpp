@@ -993,9 +993,15 @@ Status DecodeBaseline(const Value& value, const RuntimeLimits& limits, IntentBas
           return MemberError("baseline.field", "comparability", "is not recognized");
         }
       }
-      object.fields.emplace(field.path, std::move(field));
+      const FieldPath field_path = field.path;
+      if (!object.fields.emplace(field_path, std::move(field)).second) {
+        return DuplicateEntry("baseline.field", field_path.ToText());
+      }
     }
-    baseline.objects.emplace(object.id, std::move(object));
+    const ObjectId object_id = object.id;
+    if (!baseline.objects.emplace(object_id, std::move(object)).second) {
+      return DuplicateEntry("baseline.object", object_id.str());
+    }
   }
   out = std::move(baseline);
   return Status(StatusCode::Ok, ReasonCode::None);
@@ -1032,28 +1038,13 @@ namespace {
 /// ledger it wrote itself. Every step is checked.
 RuntimeLimits LedgerPayloadLimits(const RuntimeLimits& limits) {
   RuntimeLimits payload = limits;
-  const std::size_t per_record = 128;
-  std::size_t budget = 4096;
-  const std::size_t counts[] = {limits.max_findings, limits.max_global_timeline_entries,
-                                limits.max_targets};
-  for (const std::size_t count : counts) {
-    const auto added = CheckedMul<std::size_t>(per_record, count);
-    if (!added.has_value()) {
-      budget = 0;
-      break;
-    }
-    const auto total = CheckedAdd<std::size_t>(budget, *added);
-    if (!total.has_value()) {
-      budget = 0;
-      break;
-    }
-    budget = *total;
-  }
-  payload.max_value_nodes = budget == 0 ? 100000000u : budget;
+  // The payload is bounded by its bytes, and every node takes at least one.
+  payload.max_value_nodes = limits.max_record_payload_bytes;
   payload.max_value_depth = limits.max_value_depth + 8;
   payload.max_fields_per_object = limits.max_fields_per_object > 256 ? limits.max_fields_per_object : 256;
   payload.max_document_bytes = limits.max_ledger_bytes;
-  payload.max_leaf_bytes = limits.max_leaf_bytes;
+  // Summaries and details are text of the ledger's own, up to about 1 KiB.
+  payload.max_leaf_bytes = limits.max_leaf_bytes > 4096 ? limits.max_leaf_bytes : 4096;
   return payload;
 }
 
@@ -1116,6 +1107,12 @@ Status EncodeLedger(const FindingLedger& ledger, FabricEpoch write_epoch,
   }
   const std::string payload = WriteCanonicalJson(Value::MakeMap(std::move(root)));
   const auto payload_bytes = static_cast<std::uint64_t>(payload.size());
+  if (payload_bytes > ledger.limits().max_record_payload_bytes) {
+    // The reader refuses such a ledger. Writing it would replace one that can
+    // still be read.
+    return Status::Limit(ReasonCode::LedgerPayloadTooLarge,
+                         "the ledger payload exceeds the envelope a reader accepts");
+  }
   out.clear();
   out.reserve(kLedgerHeaderBytes + payload.size());
   out.insert(out.end(), kLedgerMagic, kLedgerMagic + sizeof(kLedgerMagic));
@@ -1367,12 +1364,11 @@ Status SaveLedgerFile(const FindingLedger& ledger, const std::string& path, Fabr
     }
     stream.write(reinterpret_cast<const char*>(bytes.data()),
                  static_cast<std::streamsize>(bytes.size()));
+    stream.close();
     if (!stream) {
+      std::error_code ignored;
+      std::filesystem::remove(temporary, ignored);
       return Status::Rejected(ReasonCode::LedgerHeaderInvalid, "the ledger file could not be written");
-    }
-    stream.flush();
-    if (!stream) {
-      return Status::Rejected(ReasonCode::LedgerHeaderInvalid, "the ledger file could not be flushed");
     }
   }
   std::error_code error;
@@ -1389,8 +1385,9 @@ Status SaveLedgerFile(const FindingLedger& ledger, const std::string& path, Fabr
 #if defined(_WIN32)
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
     std::error_code kind;
-    const bool transient = error.category() == std::system_category() &&
-                           (error.value() == 5 || error.value() == 32 || error.value() == 33) &&
+    const bool transient = (error == std::errc::permission_denied ||
+                            (error.category() == std::system_category() &&
+                             (error.value() == 5 || error.value() == 32 || error.value() == 33))) &&
                            !std::filesystem::is_directory(target, kind);
 #else
     const bool transient = false;

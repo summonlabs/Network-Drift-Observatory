@@ -169,6 +169,44 @@ Status ObservationPublisher::ReadFrame(FrameHeader& header, std::vector<std::uin
   return VerifyFramePayload(header, payload.data(), payload.size());
 }
 
+Status ObservationPublisher::ReadAnswer(FrameType expected, AckPayload& ack) {
+  FrameHeader header;
+  std::vector<std::uint8_t> payload;
+  Status status = ReadFrame(header, payload);
+  Value document;
+  if (status.ok()) {
+    status = ParseJson(
+        std::string_view(reinterpret_cast<const char*>(payload.data()), payload.size()),
+        config_.limits, document);
+  }
+  if (status.ok() && header.type == FrameType::ErrorFrame) {
+    ReasonCode reason = ReasonCode::WireSessionClosed;
+    std::string detail = "the server refused the frame";
+    if (const Value::Map* map = document.as_map(); map != nullptr) {
+      if (const std::optional<std::string> text = detail_::OptionalString(*map, "reason");
+          text.has_value()) {
+        static_cast<void>(TryParseReasonCode(text->c_str(), reason));
+      }
+      if (const std::optional<std::string> text = detail_::OptionalString(*map, "detail");
+          text.has_value()) {
+        detail = *text;
+      }
+    }
+    status = Status::Rejected(reason, detail);
+  } else if (status.ok() && header.type != expected) {
+    status = Status::Rejected(ReasonCode::WireFrameTypeUnsupported,
+                              "the server answered with another kind of frame");
+  }
+  if (status.ok()) {
+    status = DecodeAck(document, ack);
+  }
+  if (!status.ok()) {
+    handshaken_ = false;
+    socket_.Close();
+  }
+  return status;
+}
+
 Status ObservationPublisher::Publish(ObservationSnapshot& snapshot, AckPayload& ack) {
   if (!connected()) {
     return Status::Rejected(ReasonCode::WireHandshakeRequired, "the publisher is not connected");
@@ -186,25 +224,17 @@ Status ObservationPublisher::Publish(ObservationSnapshot& snapshot, AckPayload& 
   if (!status.ok()) {
     return status;
   }
-  FrameHeader header;
-  std::vector<std::uint8_t> payload;
-  status = ReadFrame(header, payload);
+  status = ReadAnswer(FrameType::SnapshotAck, ack);
   if (!status.ok()) {
     return status;
   }
-  Value document;
-  status = ParseJson(std::string_view(reinterpret_cast<const char*>(payload.data()), payload.size()),
-                     config_.limits, document);
-  if (!status.ok()) {
-    return status;
-  }
-  if (header.type != FrameType::SnapshotAck) {
-    return Status::Rejected(ReasonCode::WireFrameTypeUnsupported,
-                            "the server did not acknowledge the snapshot");
-  }
-  status = DecodeAck(document, ack);
-  if (!status.ok()) {
-    return status;
+  if (ack.accepted &&
+      (!(ack.snapshot == snapshot.snapshot_id) || !(ack.sequence == snapshot.sequence))) {
+    handshaken_ = false;
+    socket_.Close();
+    ack.accepted = false;
+    return Status::Rejected(ReasonCode::AuthorityMismatch,
+                            "the server acknowledged another snapshot");
   }
   if (ack.accepted) {
     next_sequence_ = SourceSequence::FromValue(snapshot.sequence.value() + 1);
@@ -226,31 +256,19 @@ Status ObservationPublisher::PublishIntent(const IntentGenerationDocument& docum
   if (!status.ok()) {
     return status;
   }
-  FrameHeader header;
-  std::vector<std::uint8_t> payload;
-  status = ReadFrame(header, payload);
-  if (!status.ok()) {
-    return status;
-  }
-  Value value;
-  status = ParseJson(std::string_view(reinterpret_cast<const char*>(payload.data()), payload.size()),
-                     config_.limits, value);
-  if (!status.ok()) {
-    return status;
-  }
-  if (header.type != FrameType::IntentAck) {
-    return Status::Rejected(ReasonCode::WireFrameTypeUnsupported,
-                            "the server did not acknowledge the intent document");
-  }
-  return DecodeAck(value, ack);
+  return ReadAnswer(FrameType::IntentAck, ack);
 }
 
 Status ObservationPublisher::PublishRaw(std::string_view payload, FrameType type, AckPayload& ack) {
   if (!connected()) {
     return Status::Rejected(ReasonCode::WireHandshakeRequired, "the publisher is not connected");
   }
-  Status status = SendFrame(type, static_cast<std::uint16_t>(FrameFlags::ExpectResponse), 
-                            Value::MakeString(std::string(payload)));
+  std::vector<std::uint8_t> frame;
+  Status status = EncodeFrame(type, static_cast<std::uint16_t>(FrameFlags::ExpectResponse),
+                              ++frame_sequence_, payload, config_.limits, frame);
+  if (status.ok()) {
+    status = socket_.SendAll(frame.data(), frame.size());
+  }
   if (!status.ok()) {
     return status;
   }

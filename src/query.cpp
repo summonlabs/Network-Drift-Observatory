@@ -113,6 +113,9 @@ bool Matches(const Finding& finding, const QuerySpec& spec, NdoTime now) {
   if (!AgeMatches(finding, spec, now, age)) {
     return false;
   }
+  if (spec.state.has_value()) {
+    return true;  // asking for a state is asking for the findings in it
+  }
   switch (finding.state) {
     case FindingState::Resolved:
       return spec.include_resolved;
@@ -218,7 +221,7 @@ Result<QueryResult> ExecuteQuery(const std::vector<Finding>& findings, const Que
   });
 
   const std::size_t begin = std::min(spec.offset, matched.size());
-  const std::size_t end = std::min(begin + spec.limit, matched.size());
+  const std::size_t end = begin + std::min(spec.limit, matched.size() - begin);
   result.truncated = end < matched.size() || begin > 0;
   for (std::size_t index = begin; index < end; ++index) {
     result.findings.push_back(*matched[index]);
@@ -275,7 +278,7 @@ Result<TimelinePage> ExecuteTimelineQuery(const std::vector<TimelineEntry>& entr
             });
   page.total_matched = matched.size();
   const std::size_t begin = std::min(spec.offset, matched.size());
-  const std::size_t end = std::min(begin + spec.limit, matched.size());
+  const std::size_t end = begin + std::min(spec.limit, matched.size() - begin);
   page.truncated = end < matched.size() || begin > 0;
   for (std::size_t index = begin; index < end; ++index) {
     page.entries.push_back(*matched[index]);

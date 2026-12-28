@@ -118,15 +118,6 @@ ndo::ObservationSnapshot MatchingSnapshot(std::uint64_t sequence, ndo::NdoTime c
   return snapshot;
 }
 
-const ndo::Finding* FindByPath(const std::vector<ndo::Finding>& findings, const std::string& path) {
-  for (const ndo::Finding& finding : findings) {
-    if (finding.identity.path.ToText() == path) {
-      return &finding;
-    }
-  }
-  return nullptr;
-}
-
 bool HasEvent(const ndo::Finding& finding, ndo::TimelineEventKind kind) {
   for (const ndo::TimelineEntry& entry : finding.timeline) {
     if (entry.kind == kind) {

@@ -125,6 +125,10 @@ Status Observatory::RegisterSource(const SourceDescriptor& descriptor) {
   }
   const auto existing = sources_.find(descriptor.id);
   if (existing != sources_.end()) {
+    if (descriptor.epoch < existing->second.epoch) {
+      return Status::Stale(ReasonCode::FencedStaleEpoch,
+                           "source epoch regressed; the registration is refused");
+    }
     if (descriptor.incarnation < existing->second.incarnation) {
       return Status::Stale(ReasonCode::FencedStaleIncarnation,
                            "source incarnation regressed; the registration is refused");
@@ -221,6 +225,7 @@ Status Observatory::IngestObservationJson(std::string_view json, ObservationAdmi
   ObservationSnapshot snapshot;
   Status status = ParseObservationJson(json, config_.limits, snapshot);
   if (!status.ok()) {
+    std::lock_guard<std::mutex> lock(mutex_);
     ++counters_.observations_rejected;
     return status;
   }
@@ -233,6 +238,8 @@ Status Observatory::BuildEvaluationInput(NdoTime now, EvaluationInput& input) co
   input.incarnation = config_.incarnation;
   input.policy = config_.policy.id;
   input.policy_digest = config_.policy.ComputeDigest();
+  input.rules = config_.policy;
+  input.ledger_generation = ledger_generation_;
   input.sequence = evaluation_sequence_ + 1;
 
   // The evaluation set is the union of everything the ledger knows about and
@@ -326,11 +333,7 @@ Result<EvaluationOutcome> Observatory::EvaluateInternal(const EvaluationInput& i
   outcome.sequence = input.sequence;
   outcome.targets.resize(input.targets.size());
 
-  ObservatoryPolicy policy;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    policy = config_.policy;
-  }
+  const ObservatoryPolicy& policy = input.rules;
 
   const std::size_t workers = std::min<std::size_t>(
       config_.evaluation_workers == 0 ? 1 : config_.evaluation_workers,
@@ -347,7 +350,7 @@ Result<EvaluationOutcome> Observatory::EvaluateInternal(const EvaluationInput& i
       if (begin >= end) {
         continue;
       }
-      threads.emplace_back([this, &input, policy, begin, end, &outcome]() {
+      threads.emplace_back([this, &input, &policy, begin, end, &outcome]() {
         EvaluateTargetRange(input, policy, begin, end, outcome.targets);
       });
     }
@@ -376,12 +379,24 @@ Result<EvaluationOutcome> Observatory::EvaluateInternal(const EvaluationInput& i
                          "the epoch or incarnation changed while the evaluation was running");
   }
 
+  if (input.ledger_generation != ledger_generation_) {
+    ++counters_.evaluations_fenced;
+    return Status::Stale(ReasonCode::FencedStaleSequence,
+                         "the ledger was replaced while the evaluation was running");
+  }
   if (apply) {
+    if (input.sequence < applied_sequence_) {
+      // A later evaluation saw everything this one saw, and possibly more.
+      ++counters_.evaluations_fenced;
+      return Status::Stale(ReasonCode::FencedStaleSequence,
+                           "a newer evaluation was applied while this one was running");
+    }
     LedgerApplyReport report;
     const Status status = ledger_.ApplyEvaluation(outcome, policy, input.now, report);
     if (!status.ok()) {
       return status;
     }
+    applied_sequence_ = input.sequence;
     counters_.findings_created += report.created;
     counters_.findings_resolved += report.resolved;
     counters_.findings_reopened += report.reopened;
@@ -413,6 +428,7 @@ Result<EvaluationOutcome> Observatory::EvaluateAt(NdoTime now, bool apply) {
       return status;
     }
     input.resolution_confirmations = config_.policy.resolution_confirmations;
+    evaluation_sequence_ = input.sequence;
     ++active_evaluations_;
   }
   return EvaluateInternal(input, apply);
@@ -453,6 +469,10 @@ Status Observatory::SetPolicy(ObservatoryPolicy policy, NdoTime now) {
   if (!status.ok()) {
     return status;
   }
+  if (policy.evidence == EvidenceClass::Unknown) {
+    return Status::Rejected(ReasonCode::EncodingMalformed,
+                            "policy must declare its evidence class");
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   const Digest previous = config_.policy.ComputeDigest();
   config_.policy = std::move(policy);
@@ -468,6 +488,7 @@ Status Observatory::SetPolicy(ObservatoryPolicy policy, NdoTime now) {
   entry.detail = std::string("policy ") + config_.policy.id.str() + " installed; previous digest " +
                  previous.ToShortHex();
   ledger_.RecordEvent(std::move(entry));
+  ledger_.RetireUnrequiredTargets(config_.policy.required_targets, now);
   return Status(StatusCode::Ok, ReasonCode::None);
 }
 
@@ -523,15 +544,18 @@ Result<ReportInputs> Observatory::CollectReportInputs(const ReportSpec& spec) co
     if (!spec.include_superseded && finding->state == FindingState::Superseded) {
       continue;
     }
+    if (!spec.include_retired && finding->state == FindingState::Retired) {
+      continue;
+    }
     if (!spec.include_suppressed && finding->state == FindingState::Suppressed) {
       continue;
     }
+    ++inputs.matching_findings;
     if (inputs.findings.size() >= report_budget) {
       inputs.truncated = true;
-      break;
+      continue;
     }
     inputs.findings.push_back(*finding);
-    ++inputs.matching_findings;
   }
   if (spec.include_groups) {
     for (const RootCauseGroup* group : ledger_.Groups()) {
@@ -614,6 +638,7 @@ Status Observatory::Load(const std::string& path, LedgerRecoveryReport& report) 
   }
   std::lock_guard<std::mutex> lock(mutex_);
   ledger_ = std::move(decoded);
+  ++ledger_generation_;
   ++counters_.recoveries;
   return Status(StatusCode::Ok, ReasonCode::None);
 }
@@ -637,6 +662,7 @@ Status Observatory::DecodeState(const std::uint8_t* bytes, std::size_t size,
   }
   std::lock_guard<std::mutex> lock(mutex_);
   ledger_ = std::move(decoded);
+  ++ledger_generation_;
   ++counters_.recoveries;
   return Status(StatusCode::Ok, ReasonCode::None);
 }

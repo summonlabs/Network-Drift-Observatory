@@ -112,6 +112,8 @@ struct NDO_API TargetEvaluation {
   /// Meaningful only when compliance_decidable is true.
   bool compliant{false};
   ReasonCode decision_reason{ReasonCode::NoFreshEvidence};
+  /// The observation the comparison rests on. Unset when none was usable.
+  SnapshotId evidence;
   std::vector<FindingDraft> drafts;
   /// Deterministic trace of the decision for this target.
   std::vector<std::string> trace;

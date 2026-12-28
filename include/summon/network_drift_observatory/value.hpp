@@ -142,6 +142,12 @@ NDO_NODISCARD NDO_API ValueRelation RelateValues(const Value& lhs, const Value& 
 /// lone surrogates, no truncated sequences).
 NDO_NODISCARD NDO_API bool IsValidUtf8(std::string_view text) noexcept;
 
+/// The number of bytes, at most max_bytes, after which valid UTF-8 text can be
+/// cut without splitting a character. Shortened text is stored in the ledger,
+/// and a ledger with half a character in it cannot be read again.
+NDO_NODISCARD NDO_API std::size_t Utf8PrefixLength(std::string_view text,
+                                                   std::size_t max_bytes) noexcept;
+
 }  // namespace network_drift_observatory
 }  // namespace summon
 
